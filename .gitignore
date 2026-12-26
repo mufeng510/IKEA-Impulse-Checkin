@@ -1,0 +1,5 @@
+# 运行产物与临时文件
+.temp/
+logs/
+__pycache__/
+*.pyc

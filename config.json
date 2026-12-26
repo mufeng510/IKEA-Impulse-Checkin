@@ -1,0 +1,19 @@
+{
+  "mini_program": {
+    "name": "宜家家居",
+    "title_keywords": ["IKEA", "宜家家居"],
+    "search_keyword": "宜家家居"
+  },
+  "nav": {
+    "tab_mine": "我的",
+    "mine_page_marker": "我的订单",
+    "points_entry": "可用积分",
+    "points_page": "积分商城",
+    "sign_entry": "签到赚积分",
+    "play_page": "成长乐园",
+    "sign_module": "每日签到",
+    "sign_page": "签到",
+    "today_label": "今天"
+  },
+  "success_markers": ["签到成功", "签到完成", "明日再来", "今日已签到"]
+}
