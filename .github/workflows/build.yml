@@ -1,0 +1,55 @@
+name: Build Windows Release
+
+on:
+  push:
+    tags: ["v*"]        # 推送 v 开头的 tag 时构建并发布 Release
+  workflow_dispatch: {}  # 也支持手动触发（仅构建，上传 artifact）
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Build exe (PyInstaller)
+        run: pyinstaller --noconfirm --clean --onefile --windowed --name IKEA-Checkin gui.py
+
+      - name: Package zip
+        shell: pwsh
+        run: |
+          $ref = "${{ github.ref_name }}"
+          $ver = if ($ref -like "v*") { $ref } else { "dev" }
+          New-Item -ItemType Directory -Force dist\package | Out-Null
+          Copy-Item dist\IKEA-Checkin.exe dist\package\
+          Copy-Item config.json dist\package\
+          Copy-Item README.md dist\package\
+          $zip = "IKEA-Checkin-$ver-windows-x64.zip"
+          Compress-Archive -Path dist\package\* -DestinationPath $zip
+          Write-Host "Packaged: $zip"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: IKEA-Checkin-windows-x64
+          path: IKEA-Checkin-*-windows-x64.zip
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: IKEA-Checkin-*-windows-x64.zip
+          generate_release_notes: true

@@ -9,16 +9,33 @@
 
 | 文件 | 作用 |
 | --- | --- |
-| `ikea_checkin.py` | 主程序（签到全流程） |
+| `gui.py` | 图形界面（签到、诊断、计划任务管理、日志、配置编辑全部集中于此） |
+| `ikea_checkin.py` | 主程序（签到全流程，GUI 与计划任务都调用它） |
 | `config.json` | 配置：各页面入口文字、页面名等，小程序改版时只需改这里 |
-| `run_checkin.cmd` | 手动触发（双击即用） |
-| `install_task.ps1` | 安装/管理每天 11:00 的 Windows 计划任务 |
+| `run_checkin.cmd` | 命令行手动触发（双击即用） |
+| `install_task.ps1` | 命令行安装/管理每天定时计划任务 |
+| `requirements.txt` | Python 依赖清单 |
+| `.github/workflows/build.yml` | GitHub Actions：自动构建 exe 并发布到 Release |
 | `logs/` | 运行日志：`checkin-日期.log`（过程）与 `last_result.json`（最近一次结果） |
 | `.temp/` | 调试时的页面结构快照（`page_dump.txt` 等），排查问题用 |
 
 ## 使用
 
-### 手动签到
+### 图形界面（推荐）
+
+```
+python gui.py
+```
+
+一个窗口包含全部常用操作，分三个标签页：
+
+- **签到**：立即签到、只打开小程序、诊断页面；下方实时显示运行日志与最近一次结果；一键打开日志文件夹。
+- **计划任务**：设定每天签到时间并安装/更新任务（也可删除、查看任务状态），与命令行 `install_task.ps1` 等效。
+- **配置**：在线编辑 `config.json`，保存时自动校验 JSON。
+
+> 打包版 `IKEA-Checkin.exe` 同样支持 `--auto` 参数（计划任务无界面签到时使用）。
+
+### 命令行手动签到
 双击 `run_checkin.cmd`，或：
 
 ```
@@ -44,6 +61,22 @@ powershell -ExecutionPolicy Bypass -File .\install_task.ps1
 ### 其他命令
 - `python ikea_checkin.py --open`　只打开宜家小程序（不签到）
 - `python ikea_checkin.py --doctor`　诊断：打印当前页面结构与今日签到格状态，出问题时先跑这个
+
+## 下载安装包（GitHub Actions 自动构建）
+
+仓库已配置 CI（`.github/workflows/build.yml`）：推送 `v` 开头的 tag（如 `v1.0.0`）即自动在 Windows 环境用 PyInstaller 打包，并把 zip 安装包发布到 GitHub Release：
+
+```
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+Release 附件 `IKEA-Checkin-vX.Y.Z-windows-x64.zip` 解压即用，内含：
+
+- `IKEA-Checkin.exe`：图形界面，双击打开；被计划任务调用时自动无界面签到
+- `config.json`、`README.md`
+
+> exe 运行无需安装 Python。也可在仓库 Actions 页手动触发构建（仅产出 artifact，不发布 Release）。
 
 ## 工作原理
 

@@ -39,7 +39,11 @@ try:
 except Exception:
     pass
 
-BASE = Path(__file__).resolve().parent
+# PyInstaller --onefile 打包后，config/logs 需落在 exe 同级目录，而非临时解包目录
+if getattr(sys, "frozen", False):
+    BASE = Path(sys.executable).resolve().parent
+else:
+    BASE = Path(__file__).resolve().parent
 LOG_DIR = BASE / "logs"
 TEMP_DIR = BASE / ".temp"
 LOG_DIR.mkdir(exist_ok=True)
@@ -725,11 +729,15 @@ def main() -> int:
     args = ap.parse_args()
     _verbose = args.verbose
 
-    cfg = json.loads((BASE / "config.json").read_text(encoding="utf-8"))
-    auto.SetGlobalSearchTimeout(2.0)
-
     status, detail = "failed", ""
     try:
+        cfg_path = BASE / "config.json"
+        if not cfg_path.exists():
+            log(f"找不到配置文件: {cfg_path}（请确认 config.json 与程序放在同一目录）", "ERROR")
+            return EXIT_FAIL
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        auto.SetGlobalSearchTimeout(2.0)
+
         if args.doctor:
             return doctor(cfg)
         code = run(cfg, do_open_only=args.open)

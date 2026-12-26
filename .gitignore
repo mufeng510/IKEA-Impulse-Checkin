@@ -3,3 +3,9 @@
 logs/
 __pycache__/
 *.pyc
+
+# PyInstaller 本地构建产物
+build/
+dist/
+*.spec
+*.zip
