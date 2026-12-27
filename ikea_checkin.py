@@ -204,8 +204,51 @@ def miniprogram_window(cfg) -> int | None:
     return (visible or cands)[0][0]
 
 
+def _yellow_clusters(shot, r_thr=210, g_lo=170, g_hi=240, b_thr=95):
+    """把截图中的亮黄色像素做连通块聚类，返回 [(x1,y1,x2,y2,像素数), ...]"""
+    px = shot.load()
+    w, h = shot.width, shot.height
+    mask = [[False] * w for _ in range(h)]
+    pts = []
+    for y in range(h):
+        row = mask[y]
+        for x in range(w):
+            cr, cg, cb = px[x, y]
+            if cr > r_thr and g_lo < cg < g_hi and cb < b_thr:
+                row[x] = True
+                pts.append((x, y))
+    if not pts:
+        return []
+    visited = [[False] * w for _ in range(h)]
+    clusters = []
+    for x0, y0 in pts:
+        if visited[y0][x0]:
+            continue
+        stack = [(x0, y0)]
+        visited[y0][x0] = True
+        xs, ys, n = [x0], [y0], 0
+        while stack:
+            x, y = stack.pop()
+            n += 1
+            for dx in (-2, -1, 0, 1, 2):
+                for dy in (-2, -1, 0, 1, 2):
+                    nx, ny = x + dx, y + dy
+                    if 0 <= nx < w and 0 <= ny < h and mask[ny][nx] and not visited[ny][nx]:
+                        visited[ny][nx] = True
+                        stack.append((nx, ny))
+                        xs.append(nx)
+                        ys.append(ny)
+        clusters.append((min(xs), min(ys), max(xs), max(ys), n))
+    return clusters
+
+
 def open_miniprogram(cfg) -> int:
-    """通过微信搜索打开宜家小程序：Ctrl+F 搜索 -> 点击“最近使用过的小程序”里的条目"""
+    """通过微信搜索打开宜家小程序：Ctrl+F 搜索 -> 点击“最近使用过的小程序”里的条目
+
+    入口定位：把搜索下拉面板里的亮黄色像素做连通块聚类，筛选出“图标大小”的簇
+    （宜家 LOGO 是亮黄色圆形），按从上到下逐个点击并验证小程序窗口是否出现，
+    避免聊天记录里的黄色头像/表情等干扰。
+    """
     wx = ensure_wechat()
     bring_to_front(wx)
     time.sleep(0.5)
@@ -213,32 +256,49 @@ def open_miniprogram(cfg) -> int:
     auto.SendKeys("{Ctrl}f", waitTime=0.8)
     auto.SendKeys("{Ctrl}a", waitTime=0.2)
     auto.SendKeys("{Ctrl}v", waitTime=1.2)
-    time.sleep(1.2)
+    time.sleep(1.5)
 
-    # 以宜家 LOGO 的亮黄色为锚点定位入口，避免依赖固定坐标/分辨率
     r = win_rect(wx)
     w, h = r.right - r.left, r.bottom - r.top
     shot = ImageGrab.grab(bbox=(r.left + 40, r.top + 40, r.left + int(w * 0.65), r.top + int(h * 0.8))).convert("RGB")
-    px = shot.load()
-    xs, ys = [], []
-    for y in range(shot.height):
-        for x in range(shot.width):
-            cr, cg, cb = px[x, y]
-            if cr > 210 and 170 < cg < 240 and cb < 95:
-                xs.append(x)
-                ys.append(y)
-    if len(xs) > 30:
-        cx = int(sum(xs) / len(xs)) + r.left + 40
-        cy = int(sum(ys) / len(ys)) + r.top + 40
-        log(f"定位到小程序入口图标 ({cx},{cy})，黄色像素 {len(xs)}")
+    clusters = _yellow_clusters(shot, 210)
+    log(f"黄色连通块: {len(clusters)} 个 -> {clusters[:8]}")
+
+    # 图标大小的候选：宽高在 16~110px 之间、像素数适中，优先靠上（下拉列表在上半部）
+    cands = [
+        c for c in clusters
+        if 200 <= c[4] <= 8000 and 16 <= (c[2] - c[0]) <= 110 and 16 <= (c[3] - c[1]) <= 130
+    ]
+    cands.sort(key=lambda c: (c[1], c[0]))
+    log(f"图标大小的候选簇: {cands}")
+
+    tried = False
+    for c in cands:
+        if tried:
+            # 上一轮点到了别处（下拉可能已关闭），重新进入搜索状态再试下一个候选
+            bring_to_front(wx)
+            auto.SendKeys("{Ctrl}f", waitTime=0.8)
+            auto.SendKeys("{Ctrl}a", waitTime=0.2)
+            auto.SendKeys("{Ctrl}v", waitTime=1.2)
+            time.sleep(1.5)
+        cx = (c[0] + c[2]) // 2 + r.left + 40
+        cy = (c[1] + c[3]) // 2 + r.top + 40
         click_point(cx, cy)
-    else:
+        tried = True
+        log(f"点击候选图标簇 ({cx},{cy})，簇={c}")
+        for _ in range(8):
+            time.sleep(1.0)
+            hwnd = miniprogram_window(cfg)
+            if hwnd:
+                log(f"小程序窗口已就绪 hwnd=0x{hwnd:08X}")
+                return hwnd
+    if not tried:
         fy = r.top + int(h * 0.56)
         fx = r.left + int(w * 0.11)
-        log(f"未定位到黄色图标，按相对位置点击 ({fx},{fy})", "WARN")
+        log(f"未定位到黄色图标簇，按相对位置点击 ({fx},{fy})", "WARN")
         click_point(fx, fy)
 
-    for _ in range(30):
+    for _ in range(20):
         time.sleep(1.0)
         hwnd = miniprogram_window(cfg)
         if hwnd:
