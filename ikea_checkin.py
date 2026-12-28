@@ -107,15 +107,56 @@ def click_point(x: int, y: int) -> None:
 
 
 def bring_to_front(hwnd: int) -> bool:
-    u32.ShowWindow(hwnd, 9)  # SW_RESTORE
-    time.sleep(0.2)
+    """把窗口强行带到前台（计划任务等后台进程调用时，SetForegroundWindow 常被前台锁拒绝）
+
+    依次尝试：显示/还原 -> 提到 z 序顶部 -> AttachThreadInput 抢占 -> ALT 键解锁 -> 点击标题栏
+    返回是否真的成为前台窗口。
+    """
+    if not hwnd:
+        return False
+    if u32.GetForegroundWindow() == hwnd:
+        return True
+    if not u32.IsWindowVisible(hwnd):
+        u32.ShowWindow(hwnd, 5)   # SW_SHOW
+        time.sleep(0.4)
+        if not u32.IsWindowVisible(hwnd):
+            u32.ShowWindow(hwnd, 9)  # SW_RESTORE（托盘还原）
+            time.sleep(0.4)
+    u32.BringWindowToTop(hwnd)
+    time.sleep(0.15)
+
+    # AttachThreadInput：借用前台线程的输入状态，绕过前台锁
+    fg = u32.GetForegroundWindow()
+    tid_fg = u32.GetWindowThreadProcessId(fg, None)
+    tid_self = ctypes.windll.kernel32.GetCurrentThreadId()
+    attached = False
+    if tid_fg and tid_fg != tid_self:
+        attached = bool(u32.AttachThreadInput(tid_self, tid_fg, True))
+    try:
+        u32.SetForegroundWindow(hwnd)
+        u32.BringWindowToTop(hwnd)
+    finally:
+        if attached:
+            u32.AttachThreadInput(tid_self, tid_fg, False)
+    time.sleep(0.35)
+    if u32.GetForegroundWindow() == hwnd:
+        return True
+
+    # ALT 键按下/抬起可解除系统的前台锁限制
+    u32.keybd_event(0x12, 0, 0, 0)
+    time.sleep(0.05)
+    u32.keybd_event(0x12, 0, 2, 0)
     u32.SetForegroundWindow(hwnd)
     time.sleep(0.35)
     if u32.GetForegroundWindow() == hwnd:
         return True
+
+    # 兜底：窗口已置顶，点一下标题栏即可激活
+    u32.BringWindowToTop(hwnd)
+    time.sleep(0.2)
     r = win_rect(hwnd)
     click_point((r.left + r.right) // 2, r.top + 14)
-    time.sleep(0.35)
+    time.sleep(0.45)
     return u32.GetForegroundWindow() == hwnd
 
 
@@ -242,78 +283,95 @@ def _yellow_clusters(shot, r_thr=210, g_lo=170, g_hi=240, b_thr=95):
     return clusters
 
 
-def open_miniprogram(cfg) -> int:
-    """通过微信搜索打开宜家小程序：Ctrl+F 搜索 -> 点击“最近使用过的小程序”里的条目
+def _search_and_open_once(cfg, wx, kw) -> int | None:
+    """一轮：激活微信 -> Ctrl+F 搜索 -> 聚类找图标 -> 点击 -> 等窗口出现"""
+    if not bring_to_front(wx):
+        log("无法把微信切到前台（前台锁/窗口被遮挡）", "WARN")
+        return None
+    time.sleep(0.4)
 
-    入口定位：把搜索下拉面板里的亮黄色像素做连通块聚类，筛选出“图标大小”的簇
-    （宜家 LOGO 是亮黄色圆形），按从上到下逐个点击并验证小程序窗口是否出现，
-    避免聊天记录里的黄色头像/表情等干扰。
-    """
-    wx = ensure_wechat()
-    bring_to_front(wx)
-    time.sleep(0.5)
-    auto.SetClipboardText(cfg["mini_program"]["search_keyword"])
-    auto.SendKeys("{Ctrl}f", waitTime=0.8)
+    auto.SetClipboardText(kw)
+    auto.SendKeys("{Ctrl}f", waitTime=0.9)
     auto.SendKeys("{Ctrl}a", waitTime=0.2)
     auto.SendKeys("{Ctrl}v", waitTime=1.2)
     time.sleep(1.5)
+
+    if u32.GetForegroundWindow() != wx:
+        log("搜索过程中微信失去了前台，放弃本轮", "WARN")
+        return None
 
     r = win_rect(wx)
     w, h = r.right - r.left, r.bottom - r.top
     shot = ImageGrab.grab(bbox=(r.left + 40, r.top + 40, r.left + int(w * 0.65), r.top + int(h * 0.8))).convert("RGB")
     clusters = _yellow_clusters(shot, 210)
-    log(f"黄色连通块: {len(clusters)} 个 -> {clusters[:8]}")
+    log(f"黄色连通块: {len(clusters)} 个 -> {clusters[:6]}")
 
-    # 图标大小的候选：宽高在 16~110px 之间、像素数适中，优先靠上（下拉列表在上半部）
     cands = [
         c for c in clusters
         if 200 <= c[4] <= 8000 and 16 <= (c[2] - c[0]) <= 110 and 16 <= (c[3] - c[1]) <= 130
     ]
     cands.sort(key=lambda c: (c[1], c[0]))
     log(f"图标大小的候选簇: {cands}")
+    if not cands:
+        return None
 
-    tried = False
-    for c in cands:
-        if tried:
-            # 上一轮点到了别处（下拉可能已关闭），重新进入搜索状态再试下一个候选
-            bring_to_front(wx)
+    for idx, c in enumerate(cands):
+        if idx:
+            # 上一轮点到别处（下拉可能关闭），重新进入搜索状态再点下一个候选
+            if not bring_to_front(wx):
+                return None
             auto.SendKeys("{Ctrl}f", waitTime=0.8)
             auto.SendKeys("{Ctrl}a", waitTime=0.2)
             auto.SendKeys("{Ctrl}v", waitTime=1.2)
             time.sleep(1.5)
+            if u32.GetForegroundWindow() != wx:
+                return None
         cx = (c[0] + c[2]) // 2 + r.left + 40
         cy = (c[1] + c[3]) // 2 + r.top + 40
-        click_point(cx, cy)
-        tried = True
         log(f"点击候选图标簇 ({cx},{cy})，簇={c}")
+        click_point(cx, cy)
         for _ in range(8):
             time.sleep(1.0)
             hwnd = miniprogram_window(cfg)
             if hwnd:
                 log(f"小程序窗口已就绪 hwnd=0x{hwnd:08X}")
                 return hwnd
-    if not tried:
-        fy = r.top + int(h * 0.56)
-        fx = r.left + int(w * 0.11)
-        log(f"未定位到黄色图标簇，按相对位置点击 ({fx},{fy})", "WARN")
-        click_point(fx, fy)
+    return None
 
-    for _ in range(20):
-        time.sleep(1.0)
-        hwnd = miniprogram_window(cfg)
+
+def open_miniprogram(cfg) -> int:
+    """通过微信搜索打开宜家小程序（多轮重试 + 每轮校验前台与搜索结果）
+
+    入口定位：把搜索下拉面板里的亮黄色像素做连通块聚类，筛选出“图标大小”的簇
+    （宜家 LOGO 是亮黄色圆形），逐个点击并验证小程序窗口是否出现，避免聊天记录
+    里的黄色头像/表情干扰。计划任务从后台运行时前台锁会拦截 SetForegroundWindow，
+    因此每轮都强制激活并校验，失败则重来。
+    """
+    wx = ensure_wechat()
+    kw = cfg["mini_program"]["search_keyword"]
+    for attempt in range(1, 4):
+        log(f"打开小程序 第 {attempt}/3 轮")
+        hwnd = _search_and_open_once(cfg, wx, kw)
         if hwnd:
-            log(f"小程序窗口已就绪 hwnd=0x{hwnd:08X}")
             return hwnd
-    raise RuntimeError("打开小程序超时，请确认微信已登录且能搜索到“宜家家居”小程序")
+        auto.SendKeys("{Esc}", waitTime=0.6)  # 收起残留搜索面板
+        time.sleep(1.0)
+    raise RuntimeError("打开小程序失败：微信未能切到前台或搜索不到“宜家家居”小程序（详见日志）")
+
+
+def require_front(hwnd: int) -> None:
+    """确保窗口在前台，否则抛错——避免在锁屏/前台锁限制下盲点误伤其他程序"""
+    if not bring_to_front(hwnd):
+        raise RuntimeError("无法将微信/小程序窗口切到前台（可能锁屏、前台锁限制或被其他置顶窗口遮挡）")
 
 
 def ensure_miniprogram(cfg) -> tuple[int, bool]:
     hwnd = miniprogram_window(cfg)
     if hwnd:
-        bring_to_front(hwnd)
+        require_front(hwnd)
         return hwnd, False
     hwnd = open_miniprogram(cfg)
-    bring_to_front(hwnd)
+    require_front(hwnd)
     return hwnd, True
 
 
@@ -597,7 +655,7 @@ def ensure_mine_page(win, hwnd, nav) -> None:
         hit = find_text(win, [nav["tab_mine"]], exact=True)
         if hit:
             depth, ctrl, rect, name = hit
-            bring_to_front(hwnd)
+            require_front(hwnd)
             click_point((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2)
             log(f"点击底部 Tab「{name}」")
             if wait_text(win, [nav["mine_page_marker"]], timeout=15):
@@ -632,7 +690,7 @@ def click_until_page(win, hwnd, hit, target_pages, label, timeout_each=7.0):
         if area_c and 2 < area_p / area_c < 400:
             pts.append(((pr.left + pr.right) // 2, (pr.top + pr.bottom) // 2))
     for i, (x, y) in enumerate(pts, 1):
-        bring_to_front(hwnd)
+        require_front(hwnd)
         click_point(x, y)
         log(f"点击「{label}」尝试{i} @({x},{y})")
         if wait_page(win, target_pages, timeout=timeout_each):
@@ -700,7 +758,7 @@ def do_sign(win, hwnd, nav) -> int:
     if cellrect is not None:
         cx, cy = (cellrect.left + cellrect.right) // 2, (cellrect.top + cellrect.bottom) // 2
         attempts += [(cx, cy), (cx, cy + 12), (cx, cellrect.bottom - 8)]
-    bring_to_front(hwnd)
+    require_front(hwnd)
     for i, (x, y) in enumerate(attempts, 1):
         click_point(x, y)
         log(f"点击今日格子 ({x},{y}) 尝试 {i}")
@@ -724,6 +782,7 @@ def do_sign(win, hwnd, nav) -> int:
             break
     if btn:
         depth, ctrl, rect, name = btn
+        require_front(hwnd)
         click_point((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2)
         log(f"点击签到按钮「{name}」")
         for _ in range(20):
@@ -738,26 +797,35 @@ def do_sign(win, hwnd, nav) -> int:
 
 def run(cfg, do_open_only=False) -> int:
     nav = cfg["nav"]
-    hwnd, opened = ensure_miniprogram(cfg)
-    log(f"小程序窗口 hwnd=0x{hwnd:08X}（本次新打开={opened}）")
-    bring_to_front(hwnd)
-    if do_open_only:
-        log("仅打开模式，结束")
-        return EXIT_OK
+    prev_fg = u32.GetForegroundWindow()
+    try:
+        hwnd, opened = ensure_miniprogram(cfg)
+        log(f"小程序窗口 hwnd=0x{hwnd:08X}（本次新打开={opened}）")
+        require_front(hwnd)
+        if do_open_only:
+            log("仅打开模式，结束")
+            return EXIT_OK
 
-    win = auto.ControlFromHandle(hwnd)
-    time.sleep(2.0)
-    log(f"当前页面: {page_name(win)}")
+        win = auto.ControlFromHandle(hwnd)
+        time.sleep(2.0)
+        log(f"当前页面: {page_name(win)}")
 
-    if page_name(win) != nav["sign_page"]:
-        ensure_mine_page(win, hwnd, nav)
-        open_points_page(win, hwnd, nav)
-        open_sign_page(win, hwnd, nav)
-    log(f"已到达签到页: {page_name(win)}")
-    code = do_sign(win, hwnd, nav)
-    rows = dump_page(win, TEMP_DIR / "sign_page_after.txt")
-    log(f"签到页文本摘要: {' | '.join(n for n, *_ in rows)[:200]}")
-    return code
+        if page_name(win) != nav["sign_page"]:
+            ensure_mine_page(win, hwnd, nav)
+            open_points_page(win, hwnd, nav)
+            open_sign_page(win, hwnd, nav)
+        log(f"已到达签到页: {page_name(win)}")
+        code = do_sign(win, hwnd, nav)
+        rows = dump_page(win, TEMP_DIR / "sign_page_after.txt")
+        log(f"签到页文本摘要: {' | '.join(n for n, *_ in rows)[:200]}")
+        return code
+    finally:
+        # 归还前台，避免把用户正在用的窗口抢走后不还
+        if prev_fg and prev_fg != u32.GetForegroundWindow() and u32.IsWindow(prev_fg):
+            try:
+                u32.SetForegroundWindow(prev_fg)
+            except Exception:
+                pass
 
 
 def doctor(cfg) -> int:
