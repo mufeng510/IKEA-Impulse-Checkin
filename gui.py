@@ -129,6 +129,8 @@ def _ps_run(script: str) -> str:
 
 
 def ps_install_script(time_str: str) -> str:
+    """生成“提权安装计划任务”的 PowerShell 脚本（必须 RunLevel Highest：
+    管理员窗口在前台时 UIPI 会拦掉普通权限进程的全部模拟输入）"""
     if getattr(sys, "frozen", False):
         exe = Path(sys.executable).resolve()
         argument = "--auto"
@@ -146,10 +148,24 @@ $ErrorActionPreference = 'Stop'
 $act = {action}
 $trg = New-ScheduledTaskTrigger -Daily -At '{time_str}'
 $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Hours 1)
-Register-ScheduledTask -TaskName '{TASK_NAME}' -Action $act -Trigger $trg -Settings $set -Force | Out-Null
-Write-Output ('Installed: daily at ' + '{time_str}')
+$pr = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest
+Register-ScheduledTask -TaskName '{TASK_NAME}' -Action $act -Trigger $trg -Settings $set -Principal $pr -Force | Out-Null
+Write-Output ('Installed: daily at ' + '{time_str}' + '  RunLevel: Highest')
 Get-ScheduledTask -TaskName '{TASK_NAME}' | Get-ScheduledTaskInfo | Format-List TaskName,NextRunTime,LastRunTime,LastTaskResult
 """.strip()
+
+
+def run_ps_elevated(script: str) -> str:
+    """把脚本写入临时 .ps1 并以管理员权限执行（会弹 UAC 提示）"""
+    tmp = ck.TEMP_DIR / "gui_task.ps1"
+    ck.TEMP_DIR.mkdir(exist_ok=True)
+    tmp.write_text(script, encoding="ascii", errors="replace")
+    launcher = (
+        "$p = Start-Process powershell -Verb RunAs -ArgumentList "
+        f"'-NoProfile','-ExecutionPolicy','Bypass','-File','{tmp}' -Wait -PassThru; "
+        "Write-Output ('ElevatedExit: ' + $p.ExitCode)"
+    )
+    return _ps_run(launcher)
 
 
 PS_STATUS = f"""
@@ -173,9 +189,9 @@ if ($t) {{
 """.strip()
 
 
-def _task_worker(script: str, ok_msg: str) -> None:
-    out = _ps_run(script)
-    LOG_Q.put(out or "(无输出)")
+def _task_worker(script: str, ok_msg: str, elevated: bool = False) -> None:
+    out = run_ps_elevated(script) if elevated else _ps_run(script)
+    LOG_Q.put(out or "(无输出；若安装失败请确认已点击 UAC 提示中的“是”)")
     if ok_msg:
         LOG_Q.put(ok_msg)
     LOG_Q.put(DONE_TOKEN)
@@ -336,8 +352,8 @@ class App:
         if not re.fullmatch(r"\d{1,2}:\d{2}", t):
             messagebox.showwarning(APP_TITLE, "时间格式应为 HH:MM，例如 09:30")
             return
-        self._start(_task_worker, ps_install_script(t), "",
-                    tip=f"== {_now()} 安装计划任务（每天 {t}） ==")
+        self._start(_task_worker, ps_install_script(t), "", True,
+                    tip=f"== {_now()} 安装计划任务（每天 {t}，会弹 UAC 提示，请点“是”） ==")
 
     def on_remove_task(self) -> None:
         self._start(_task_worker, PS_REMOVE, "", tip=f"== {_now()} 删除计划任务 ==")
