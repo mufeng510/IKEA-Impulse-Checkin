@@ -121,6 +121,39 @@ def win_rect(hwnd):
     return r
 
 
+def proc_context() -> str:
+    """进程运行环境：会话/窗口站/桌面/DPI/光标（计划任务与普通进程可能不同）"""
+    parts = []
+    try:
+        sid = wt.DWORD()
+        ctypes.windll.kernel32.ProcessIdToSessionId(ctypes.windll.kernel32.GetCurrentProcessId(), ctypes.byref(sid))
+        parts.append(f"session={sid.value}")
+    except Exception:
+        pass
+    try:
+        need = wt.DWORD()
+        hwinsta = u32.GetProcessWindowStation()
+        b1 = ctypes.create_unicode_buffer(256)
+        u32.GetUserObjectInformationW(hwinsta, 2, b1, 512, ctypes.byref(need))
+        hdesk = u32.GetThreadDesktop(ctypes.windll.kernel32.GetCurrentThreadId())
+        b2 = ctypes.create_unicode_buffer(256)
+        u32.GetUserObjectInformationW(hdesk, 2, b2, 512, ctypes.byref(need))
+        parts.append(f"winsta={b1.value} desk={b2.value}")
+    except Exception:
+        pass
+    try:
+        parts.append(f"dpi={u32.GetDpiForSystem()}")
+    except Exception:
+        pass
+    try:
+        pt = wt.POINT()
+        u32.GetCursorPos(ctypes.byref(pt))
+        parts.append(f"cursor=({pt.x},{pt.y})")
+    except Exception:
+        pass
+    return " ".join(parts)
+
+
 def click_point(x: int, y: int) -> None:
     u32.SetCursorPos(int(x), int(y))
     time.sleep(0.12)
@@ -232,8 +265,14 @@ def bring_to_front(hwnd: int) -> bool:
     u32.BringWindowToTop(hwnd)
     time.sleep(0.2)
     r = win_rect(hwnd)
-    click_point((r.left + r.right) // 2, r.top + 14)
+    tx, ty = (r.left + r.right) // 2, r.top + 14
+    click_point(tx, ty)
     time.sleep(0.5)
+    pt = wt.POINT()
+    u32.GetCursorPos(ctypes.byref(pt))
+    log(f"点击标题栏 ({tx},{ty})，光标实际 ({pt.x},{pt.y})")
+    if abs(pt.x - tx) > 3 or abs(pt.y - ty) > 3:
+        log("鼠标未能移到目标位置（可能与目标不在同一桌面/会话）", "WARN")
     return u32.GetForegroundWindow() == hwnd and not is_cloaked(hwnd)
 
 
@@ -928,7 +967,7 @@ def run(cfg, do_open_only=False) -> int:
     nav = cfg["nav"]
     prev_fg = u32.GetForegroundWindow()
     try:
-        log(f"环境: 锁定={input_desktop_locked()} 前台={window_info(prev_fg)}")
+        log(f"环境: 锁定={input_desktop_locked()} 前台={window_info(prev_fg)} 进程={proc_context()}")
         if input_desktop_locked():
             raise RuntimeError("屏幕已锁定（或处于 UAC 安全桌面），无法进行界面操作，请解锁后重试")
         hwnd, opened = ensure_miniprogram(cfg)
