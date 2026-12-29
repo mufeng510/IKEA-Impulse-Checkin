@@ -59,6 +59,29 @@ EXIT_FAIL = 1
 _log_lines: list[str] = []
 _verbose = False
 
+# Win32 签名（避免 64 位下 HWND 参数被截断）
+try:
+    u32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+    u32.SetWindowPos.restype = wt.BOOL
+    u32.SetForegroundWindow.argtypes = [wt.HWND]
+    u32.SetForegroundWindow.restype = wt.BOOL
+    u32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
+    u32.ShowWindow.restype = wt.BOOL
+    u32.BringWindowToTop.argtypes = [wt.HWND]
+    u32.BringWindowToTop.restype = wt.BOOL
+    u32.AttachThreadInput.argtypes = [wt.DWORD, wt.DWORD, wt.BOOL]
+    u32.AttachThreadInput.restype = wt.BOOL
+    u32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+    u32.GetWindowThreadProcessId.restype = wt.DWORD
+except Exception:
+    pass
+
+HWND_TOPMOST = ctypes.c_void_p(-1)
+HWND_NOTOPMOST = ctypes.c_void_p(-2)
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_SHOWWINDOW = 0x0040
+
 
 # ---------------------------------------------------------------- 基础工具
 
@@ -106,22 +129,75 @@ def click_point(x: int, y: int) -> None:
     u32.mouse_event(0x0004, 0, 0, 0, 0)
 
 
+def is_cloaked(hwnd: int) -> bool:
+    """窗口是否被 DWM 隐藏（托盘隐藏的窗口常处于 cloaked 状态：可见性返回 True 但屏幕上没有内容）"""
+    try:
+        val = wt.DWORD(0)
+        ctypes.windll.dwmapi.DwmGetWindowAttribute(wt.HWND(hwnd), 14, ctypes.byref(val), ctypes.sizeof(val))
+        return bool(val.value)
+    except Exception:
+        return False
+
+
+def input_desktop_locked() -> bool:
+    """当前输入桌面是否不是 Default（锁屏 / UAC 安全桌面）"""
+    try:
+        hdesk = u32.OpenInputDesktop(0, False, 0x0100)  # DESKTOP_READOBJECTS
+        if not hdesk:
+            return True
+        name = ctypes.create_unicode_buffer(256)
+        needed = wt.DWORD()
+        u32.GetUserObjectInformationW(hdesk, 2, name, 512, ctypes.byref(needed))  # UOI_NAME
+        u32.CloseDesktop(hdesk)
+        return name.value != "Default"
+    except Exception:
+        return False
+
+
+def screen_sig(box):
+    """屏幕区域指纹（灰度缩略图），用于判断界面是否真的发生变化"""
+    try:
+        img = ImageGrab.grab(bbox=box).convert("L").resize((48, 48))
+        return bytes(img.tobytes())
+    except Exception:
+        return b""
+
+
+def sig_diff(a, b) -> float:
+    if not a or not b or len(a) != len(b):
+        return 1.0
+    diff = sum(1 for x, y in zip(a, b) if abs(x - y) > 14)
+    return diff / len(a)
+
+
+def set_topmost(hwnd: int, on: bool) -> None:
+    """保持/取消置顶：置顶期间不会被其他置顶窗口（输入法、工具条、视频等）盖住"""
+    try:
+        u32.SetWindowPos(hwnd, HWND_TOPMOST if on else HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+    except Exception:
+        pass
+
+
 def bring_to_front(hwnd: int) -> bool:
     """把窗口强行带到前台（计划任务等后台进程调用时，SetForegroundWindow 常被前台锁拒绝）
 
-    依次尝试：显示/还原 -> 提到 z 序顶部 -> AttachThreadInput 抢占 -> ALT 键解锁 -> 点击标题栏
-    返回是否真的成为前台窗口。
+    依次尝试：cloked/隐藏检测与还原 -> 临时置顶 -> BringWindowToTop -> AttachThreadInput
+    -> ALT 键解锁 -> 点击标题栏；每步后校验是否真的成为前台。返回是否成功。
     """
     if not hwnd:
         return False
-    if u32.GetForegroundWindow() == hwnd:
+    if u32.GetForegroundWindow() == hwnd and not is_cloaked(hwnd):
         return True
-    if not u32.IsWindowVisible(hwnd):
-        u32.ShowWindow(hwnd, 5)   # SW_SHOW
-        time.sleep(0.4)
-        if not u32.IsWindowVisible(hwnd):
+
+    if is_cloaked(hwnd) or not u32.IsWindowVisible(hwnd):
+        u32.ShowWindow(hwnd, 5)  # SW_SHOW
+        u32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+        time.sleep(0.5)
+        if is_cloaked(hwnd) or not u32.IsWindowVisible(hwnd):
             u32.ShowWindow(hwnd, 9)  # SW_RESTORE（托盘还原）
-            time.sleep(0.4)
+            time.sleep(0.5)
+
+    set_topmost(hwnd, True)
     u32.BringWindowToTop(hwnd)
     time.sleep(0.15)
 
@@ -139,7 +215,7 @@ def bring_to_front(hwnd: int) -> bool:
         if attached:
             u32.AttachThreadInput(tid_self, tid_fg, False)
     time.sleep(0.35)
-    if u32.GetForegroundWindow() == hwnd:
+    if u32.GetForegroundWindow() == hwnd and not is_cloaked(hwnd):
         return True
 
     # ALT 键按下/抬起可解除系统的前台锁限制
@@ -148,16 +224,17 @@ def bring_to_front(hwnd: int) -> bool:
     u32.keybd_event(0x12, 0, 2, 0)
     u32.SetForegroundWindow(hwnd)
     time.sleep(0.35)
-    if u32.GetForegroundWindow() == hwnd:
+    if u32.GetForegroundWindow() == hwnd and not is_cloaked(hwnd):
         return True
 
-    # 兜底：窗口已置顶，点一下标题栏即可激活
+    # 兜底：窗口已置顶，点一下标题栏即可激活（鼠标注入不受 UIPI 限制）
+    set_topmost(hwnd, True)
     u32.BringWindowToTop(hwnd)
     time.sleep(0.2)
     r = win_rect(hwnd)
     click_point((r.left + r.right) // 2, r.top + 14)
-    time.sleep(0.45)
-    return u32.GetForegroundWindow() == hwnd
+    time.sleep(0.5)
+    return u32.GetForegroundWindow() == hwnd and not is_cloaked(hwnd)
 
 
 def top_windows():
@@ -283,26 +360,62 @@ def _yellow_clusters(shot, r_thr=210, g_lo=170, g_hi=240, b_thr=95):
     return clusters
 
 
-def _search_and_open_once(cfg, wx, kw) -> int | None:
-    """一轮：激活微信 -> Ctrl+F 搜索 -> 聚类找图标 -> 点击 -> 等窗口出现"""
+def _type_search(wx, kw) -> None:
+    auto.SetClipboardText(kw)
+    auto.SendKeys("{Ctrl}f", waitTime=0.9)
+    auto.SendKeys("{Ctrl}a", waitTime=0.2)
+    auto.SendKeys("{Ctrl}v", waitTime=1.3)
+    time.sleep(1.4)
+
+
+def _search_and_open_once(cfg, wx, kw, round_idx=1) -> int | None:
+    """一轮：激活微信 -> 输入搜索词 -> 校验输入生效 -> 聚类找图标 -> 点击 -> 等窗口出现"""
+    log(f"微信窗口状态: {window_info(wx)}")
+    set_topmost(wx, True)
+    try:
+        return _search_and_open_once_inner(cfg, wx, kw, round_idx)
+    finally:
+        set_topmost(wx, False)
+
+
+def _search_and_open_once_inner(cfg, wx, kw, round_idx=1) -> int | None:
     if not bring_to_front(wx):
         log("无法把微信切到前台（前台锁/窗口被遮挡）", "WARN")
         return None
     time.sleep(0.4)
 
-    auto.SetClipboardText(kw)
-    auto.SendKeys("{Ctrl}f", waitTime=0.9)
-    auto.SendKeys("{Ctrl}a", waitTime=0.2)
-    auto.SendKeys("{Ctrl}v", waitTime=1.2)
-    time.sleep(1.5)
+    r = win_rect(wx)
+    w, h = r.right - r.left, r.bottom - r.top
+    # 搜索面板区域（会话列表一侧的上半部）
+    panel = (r.left + 40, r.top + 40, r.left + int(w * 0.55), r.top + int(h * 0.75))
+
+    before = screen_sig(panel)
+    _type_search(wx, kw)
+    after = screen_sig(panel)
+    d = sig_diff(before, after)
+    log(f"搜索面板变化度 {d:.3f}")
+    if d < 0.02:
+        # 按键没生效：可能是焦点不在搜索框，先点击搜索框位置再输入
+        log("输入似乎未生效，点击搜索框后重试", "WARN")
+        click_point(r.left + 130, r.top + 85)
+        time.sleep(0.5)
+        _type_search(wx, kw)
+        after2 = screen_sig(panel)
+        d2 = sig_diff(before, after2)
+        log(f"点击搜索框后变化度 {d2:.3f}")
+        if d2 < 0.02:
+            try:
+                ImageGrab.grab(bbox=(r.left, r.top, r.right, r.bottom)).save(TEMP_DIR / f"open_fail_r{round_idx}.png")
+            except Exception:
+                pass
+            log("搜索面板仍未出现，本轮放弃", "WARN")
+            return None
 
     if u32.GetForegroundWindow() != wx:
         log("搜索过程中微信失去了前台，放弃本轮", "WARN")
         return None
 
-    r = win_rect(wx)
-    w, h = r.right - r.left, r.bottom - r.top
-    shot = ImageGrab.grab(bbox=(r.left + 40, r.top + 40, r.left + int(w * 0.65), r.top + int(h * 0.8))).convert("RGB")
+    shot = ImageGrab.grab(bbox=panel).convert("RGB")
     clusters = _yellow_clusters(shot, 210)
     log(f"黄色连通块: {len(clusters)} 个 -> {clusters[:6]}")
 
@@ -320,10 +433,7 @@ def _search_and_open_once(cfg, wx, kw) -> int | None:
             # 上一轮点到别处（下拉可能关闭），重新进入搜索状态再点下一个候选
             if not bring_to_front(wx):
                 return None
-            auto.SendKeys("{Ctrl}f", waitTime=0.8)
-            auto.SendKeys("{Ctrl}a", waitTime=0.2)
-            auto.SendKeys("{Ctrl}v", waitTime=1.2)
-            time.sleep(1.5)
+            _type_search(wx, kw)
             if u32.GetForegroundWindow() != wx:
                 return None
         cx = (c[0] + c[2]) // 2 + r.left + 40
@@ -351,7 +461,9 @@ def open_miniprogram(cfg) -> int:
     kw = cfg["mini_program"]["search_keyword"]
     for attempt in range(1, 4):
         log(f"打开小程序 第 {attempt}/3 轮")
-        hwnd = _search_and_open_once(cfg, wx, kw)
+        if input_desktop_locked():
+            raise RuntimeError("屏幕已锁定（或处于 UAC 安全桌面），无法进行界面操作，请解锁后重试")
+        hwnd = _search_and_open_once(cfg, wx, kw, attempt)
         if hwnd:
             return hwnd
         auto.SendKeys("{Esc}", waitTime=0.6)  # 收起残留搜索面板
@@ -795,13 +907,34 @@ def do_sign(win, hwnd, nav) -> int:
     return EXIT_FAIL
 
 
+def window_info(hwnd: int) -> str:
+    """窗口状态描述，便于日志定位问题"""
+    if not hwnd:
+        return "none"
+    try:
+        buf = ctypes.create_unicode_buffer(512)
+        u32.GetWindowTextW(hwnd, buf, 512)
+        title = buf.value
+        u32.GetClassNameW(hwnd, buf, 512)
+        cls = buf.value
+        r = win_rect(hwnd)
+        return (f"{cls!r} {title!r} rect=({r.left},{r.top},{r.right},{r.bottom}) "
+                f"vis={bool(u32.IsWindowVisible(hwnd))} cloaked={is_cloaked(hwnd)} iconic={bool(u32.IsIconic(hwnd))}")
+    except Exception:
+        return "?"
+
+
 def run(cfg, do_open_only=False) -> int:
     nav = cfg["nav"]
     prev_fg = u32.GetForegroundWindow()
     try:
+        log(f"环境: 锁定={input_desktop_locked()} 前台={window_info(prev_fg)}")
+        if input_desktop_locked():
+            raise RuntimeError("屏幕已锁定（或处于 UAC 安全桌面），无法进行界面操作，请解锁后重试")
         hwnd, opened = ensure_miniprogram(cfg)
         log(f"小程序窗口 hwnd=0x{hwnd:08X}（本次新打开={opened}）")
         require_front(hwnd)
+        set_topmost(hwnd, True)  # 操作期间置顶，避免被其他置顶窗口遮挡导致点击/截图落空
         if do_open_only:
             log("仅打开模式，结束")
             return EXIT_OK
@@ -820,6 +953,10 @@ def run(cfg, do_open_only=False) -> int:
         log(f"签到页文本摘要: {' | '.join(n for n, *_ in rows)[:200]}")
         return code
     finally:
+        try:
+            set_topmost(hwnd, False)
+        except Exception:
+            pass
         # 归还前台，避免把用户正在用的窗口抢走后不还
         if prev_fg and prev_fg != u32.GetForegroundWindow() and u32.IsWindow(prev_fg):
             try:
