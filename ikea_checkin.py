@@ -227,6 +227,9 @@ def bring_to_front(hwnd: int) -> bool:
         u32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
         time.sleep(0.5)
         if is_cloaked(hwnd) or not u32.IsWindowVisible(hwnd):
+            summon_wechat(hwnd)  # 托盘隐藏的微信优先用全局热键召出
+            time.sleep(0.5)
+        if is_cloaked(hwnd) or not u32.IsWindowVisible(hwnd):
             u32.ShowWindow(hwnd, 9)  # SW_RESTORE（托盘还原）
             time.sleep(0.5)
 
@@ -324,22 +327,65 @@ def wechat_main_window():
     return fallback
 
 
+def wechat_login_window() -> bool:
+    """微信是否停在未登录（扫码）界面：登录窗口明显小于主窗口"""
+    for hwnd, cls, title, pid, vis in top_windows():
+        if cls.startswith("Qt51514QWindowIcon"):
+            r = win_rect(hwnd)
+            if (r.right - r.left) < 420 and (r.bottom - r.top) < 520:
+                return True
+    return False
+
+
+def press_hotkey(vk_mods, vk) -> None:
+    for m in vk_mods:
+        u32.keybd_event(m, 0, 0, 0)
+    time.sleep(0.06)
+    u32.keybd_event(vk, 0, 0, 0)
+    time.sleep(0.08)
+    u32.keybd_event(vk, 0, 2, 0)
+    for m in reversed(vk_mods):
+        u32.keybd_event(m, 0, 2, 0)
+
+
+def summon_wechat(hwnd) -> bool:
+    """微信收在托盘（窗口隐藏）时，用全局热键 Ctrl+Alt+W 召出主窗口"""
+    if u32.IsWindowVisible(hwnd):
+        return True
+    log("微信窗口隐藏（托盘），用热键 Ctrl+Alt+W 召出", "WARN")
+    for _ in range(3):
+        press_hotkey([0x11, 0x12], 0x57)  # Ctrl+Alt+W：微信默认“打开微信”热键
+        time.sleep(1.2)
+        if u32.IsWindowVisible(hwnd):
+            return True
+    return u32.IsWindowVisible(hwnd)
+
+
 def ensure_wechat() -> int:
     hwnd = wechat_main_window()
     if hwnd:
+        if not u32.IsWindowVisible(hwnd):
+            summon_wechat(hwnd)
         return hwnd
     for p in (r"C:\Program Files\Tencent\Weixin\Weixin.exe", r"C:\Program Files (x86)\Tencent\Weixin\Weixin.exe"):
         exe = Path(p)
         if exe.exists():
-            log(f"微信未运行，启动 {exe}")
-            subprocess.Popen([str(exe)], cwd=str(exe.parent))
+            # 必须用 explorer（普通权限外壳）启动：管理员权限运行的微信会卡死
+            log(f"微信未运行，通过 explorer 以普通权限启动 {exe}")
+            subprocess.Popen(["explorer.exe", str(exe)])
             for _ in range(40):
                 time.sleep(1.5)
                 hwnd = wechat_main_window()
                 if hwnd:
-                    return hwnd
-            break
-    raise RuntimeError("未找到微信主窗口，请确认微信已启动并已登录")
+                    break
+            if not hwnd:
+                raise RuntimeError("微信启动超时，请手动打开微信")
+            if wechat_login_window():
+                raise RuntimeError("微信处于未登录（扫码）界面：请先用手机扫码登录微信，再重新运行")
+            if not u32.IsWindowVisible(hwnd):
+                summon_wechat(hwnd)
+            return hwnd
+    raise RuntimeError("未找到微信，请确认微信已安装/已登录")
 
 
 def miniprogram_window(cfg) -> int | None:
@@ -399,12 +445,35 @@ def _yellow_clusters(shot, r_thr=210, g_lo=170, g_hi=240, b_thr=95):
     return clusters
 
 
-def _type_search(wx, kw) -> None:
+def _type_search(wx, kw, click_box=False) -> None:
+    """输入搜索词。微信 4.2 实测：焦点在聊天输入框时 Ctrl+F 不生效，点击搜索框才可靠；
+    且搜索面板打开有延迟，需要外部轮询等待。"""
+    r = win_rect(wx)
+    if click_box:
+        # 搜索框中心：窗口坐标约 (0.23w, 0.115h)，按窗口尺寸自适应
+        click_point(r.left + int((r.right - r.left) * 0.23), r.top + int((r.bottom - r.top) * 0.115))
+        time.sleep(0.8)
     auto.SetClipboardText(kw)
-    auto.SendKeys("{Ctrl}f", waitTime=0.9)
-    auto.SendKeys("{Ctrl}a", waitTime=0.2)
-    auto.SendKeys("{Ctrl}v", waitTime=1.3)
-    time.sleep(1.4)
+    if click_box:
+        auto.SendKeys("{Ctrl}a", waitTime=0.2)
+        auto.SendKeys("{Ctrl}v", waitTime=1.3)
+    else:
+        auto.SendKeys("{Ctrl}f", waitTime=0.9)
+        auto.SendKeys("{Ctrl}a", waitTime=0.2)
+        auto.SendKeys("{Ctrl}v", waitTime=1.3)
+    time.sleep(1.0)
+
+
+def _find_search_candidates(wx, panel):
+    """在搜索面板区域找“图标大小”的黄色连通块（宜家 LOGO）"""
+    shot = ImageGrab.grab(bbox=panel).convert("RGB")
+    clusters = _yellow_clusters(shot, 210)
+    cands = [
+        c for c in clusters
+        if 200 <= c[4] <= 8000 and 16 <= (c[2] - c[0]) <= 110 and 16 <= (c[3] - c[1]) <= 130
+    ]
+    cands.sort(key=lambda c: (c[1], c[0]))
+    return clusters, cands
 
 
 def _search_and_open_once(cfg, wx, kw, round_idx=1) -> int | None:
@@ -428,43 +497,38 @@ def _search_and_open_once_inner(cfg, wx, kw, round_idx=1) -> int | None:
     # 搜索面板区域（会话列表一侧的上半部）
     panel = (r.left + 40, r.top + 40, r.left + int(w * 0.55), r.top + int(h * 0.75))
 
-    before = screen_sig(panel)
-    _type_search(wx, kw)
-    after = screen_sig(panel)
-    d = sig_diff(before, after)
-    log(f"搜索面板变化度 {d:.3f}")
-    if d < 0.02:
-        # 按键没生效：可能是焦点不在搜索框，先点击搜索框位置再输入
-        log("输入似乎未生效，点击搜索框后重试", "WARN")
-        click_point(r.left + 130, r.top + 85)
-        time.sleep(0.5)
-        _type_search(wx, kw)
-        after2 = screen_sig(panel)
-        d2 = sig_diff(before, after2)
-        log(f"点击搜索框后变化度 {d2:.3f}")
-        if d2 < 0.02:
-            try:
-                ImageGrab.grab(bbox=(r.left, r.top, r.right, r.bottom)).save(TEMP_DIR / f"open_fail_r{round_idx}.png")
-            except Exception:
-                pass
-            log("搜索面板仍未出现，本轮放弃", "WARN")
-            return None
-
-    if u32.GetForegroundWindow() != wx:
-        log("搜索过程中微信失去了前台，放弃本轮", "WARN")
-        return None
-
-    shot = ImageGrab.grab(bbox=panel).convert("RGB")
-    clusters = _yellow_clusters(shot, 210)
-    log(f"黄色连通块: {len(clusters)} 个 -> {clusters[:6]}")
-
-    cands = [
-        c for c in clusters
-        if 200 <= c[4] <= 8000 and 16 <= (c[2] - c[0]) <= 110 and 16 <= (c[3] - c[1]) <= 130
-    ]
-    cands.sort(key=lambda c: (c[1], c[0]))
-    log(f"图标大小的候选簇: {cands}")
+    cands = []
+    # 第一步：点击搜索框 + 粘贴（Ctrl+F 在聊天焦点下不可靠）
+    _type_search(wx, kw, click_box=True)
+    # 第二步：轮询等待搜索面板打开（微信 4.2 面板打开有明显延迟）
+    deadline = time.time() + 18
+    while time.time() < deadline:
+        if u32.GetForegroundWindow() != wx:
+            log("搜索过程中微信失去了前台", "WARN")
+            if not bring_to_front(wx):
+                return None
+        clusters, cands = _find_search_candidates(wx, panel)
+        if cands:
+            log(f"图标大小的候选簇: {cands}")
+            break
+        time.sleep(1.0)
     if not cands:
+        # 补一次：Ctrl+F + 重输，再等一轮
+        log("搜索面板未出现图标，Ctrl+F 重试一次", "WARN")
+        _type_search(wx, kw, click_box=False)
+        deadline = time.time() + 12
+        while time.time() < deadline:
+            clusters, cands = _find_search_candidates(wx, panel)
+            if cands:
+                log(f"重试后候选簇: {cands}")
+                break
+            time.sleep(1.0)
+    if not cands:
+        try:
+            ImageGrab.grab(bbox=(r.left, r.top, r.right, r.bottom)).save(TEMP_DIR / f"open_fail_r{round_idx}.png")
+        except Exception:
+            pass
+        log("搜索面板未出现宜家入口，本轮放弃", "WARN")
         return None
 
     for idx, c in enumerate(cands):
@@ -472,7 +536,8 @@ def _search_and_open_once_inner(cfg, wx, kw, round_idx=1) -> int | None:
             # 上一轮点到别处（下拉可能关闭），重新进入搜索状态再点下一个候选
             if not bring_to_front(wx):
                 return None
-            _type_search(wx, kw)
+            _type_search(wx, kw, click_box=True)
+            time.sleep(1.0)
             if u32.GetForegroundWindow() != wx:
                 return None
         cx = (c[0] + c[2]) // 2 + r.left + 40
@@ -970,6 +1035,8 @@ def run(cfg, do_open_only=False) -> int:
         log(f"环境: 锁定={input_desktop_locked()} 前台={window_info(prev_fg)} 进程={proc_context()}")
         if input_desktop_locked():
             raise RuntimeError("屏幕已锁定（或处于 UAC 安全桌面），无法进行界面操作，请解锁后重试")
+        if wechat_login_window():
+            raise RuntimeError("微信处于未登录（扫码）界面：请先用手机扫码登录微信，再重新运行")
         hwnd, opened = ensure_miniprogram(cfg)
         log(f"小程序窗口 hwnd=0x{hwnd:08X}（本次新打开={opened}）")
         require_front(hwnd)
